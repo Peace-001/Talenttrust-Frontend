@@ -67,6 +67,21 @@ export function getEscrowContract(): Contract {
   return new Contract(CONTRACT_ADDRESS);
 }
 
+/**
+ * Encode an escrow id as the u64 ScVal the contract ABI expects.
+ * Accepts a non-negative safe integer or bigint.
+ */
+export function escrowIdScVal(id: number | bigint): xdr.ScVal {
+  if (typeof id === 'bigint') {
+    if (id < 0n) throw new RangeError('escrow id must be a non-negative integer');
+    return xdr.ScVal.scvU64(id);
+  }
+  if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) {
+    return xdr.ScVal.scvU64(BigInt(id));
+  }
+  throw new TypeError('escrow id must be a non-negative safe integer or bigint');
+}
+
 // ── ScVal decoders ──────────────────────────────────────────────────────────
 
 export class EscrowDecodeError extends Error {
@@ -156,10 +171,9 @@ export function decodeEscrow(raw: xdr.ScVal, id: number): OnChainEscrow {
 // ── Read helper ─────────────────────────────────────────────────────────────
 
 export async function getContract(id: number): Promise<OnChainEscrow> {
+  const idScVal = escrowIdScVal(id);
   try {
-    const retval = await simulateRead('get_contract', [
-      nativeToScVal(id, { type: 'u32' }),
-    ]);
+    const retval = await simulateRead('get_contract', [idScVal]);
     return decodeEscrow(retval, id);
   } catch (err) {
     if (err instanceof EscrowDecodeError) throw err;
@@ -167,7 +181,52 @@ export async function getContract(id: number): Promise<OnChainEscrow> {
   }
 }
 
+// ── Due-date reads ──────────────────────────────────────────────────────────
+
+/**
+ * Read one milestone's deadline (`get_milestone_due`) in unix seconds.
+ * Returns `null` when the contract reports no deadline for the index.
+ */
+export async function getMilestoneDue(
+  id: number,
+  index: number
+): Promise<number | null> {
+  try {
+    const retval = await simulateRead('get_milestone_due', [
+      nativeToScVal(id, { type: 'u32' }),
+      nativeToScVal(index, { type: 'u32' }),
+    ]);
+    const native = scValToNative(retval);
+    if (native === null || native === undefined) return null;
+    if (typeof native === 'bigint') return Number(native);
+    if (typeof native === 'number' && Number.isFinite(native)) return native;
+    throw new EscrowDecodeError(`milestones[${index}].due`, native);
+  } catch (err) {
+    if (err instanceof EscrowDecodeError) throw err;
+    throw new Error(parseContractError(err));
+  }
+}
+
+/**
+ * Read every milestone deadline for a contract.
+ *
+ * A deadline read that fails (transient RPC error or a decode hiccup) yields
+ * `null` for that index instead of failing the whole load — the milestone
+ * simply renders without a due chip until the next refresh.
+ */
+export async function getMilestoneDues(
+  id: number,
+  count: number
+): Promise<(number | null)[]> {
+  return Promise.all(
+    Array.from({ length: count }, (_, index) =>
+      getMilestoneDue(id, index).catch(() => null),
+    ),
+  );
+}
+
 // ── TX builders ─────────────────────────────────────────────────────────────
+
 
 export type BuiltTx = {
   xdr: string;
@@ -199,7 +258,7 @@ export async function buildDepositTx(
   const contract = getEscrowContract();
   const op = contract.call(
     'deposit_funds',
-    nativeToScVal(id, { type: 'u32' }),
+    escrowIdScVal(id),
     nativeToScVal(amountStroops, { type: 'i128' })
   );
   return buildTx(sourceAddress, op);
@@ -213,8 +272,47 @@ export async function buildReleaseTx(
   const contract = getEscrowContract();
   const op = contract.call(
     'release_milestone',
-    nativeToScVal(id, { type: 'u32' }),
+    escrowIdScVal(id),
     nativeToScVal(milestoneIndex, { type: 'u32' })
+  );
+  return buildTx(sourceAddress, op);
+}
+
+/**
+ * Build `set_milestone_due`: the contract takes the full deadline vector at
+ * once, so the editor is all-or-nothing. A `null` entry encodes as `0`,
+ * which the contract treats as "no deadline" for that index.
+ */
+export async function buildSetMilestoneDueTx(
+  id: number,
+  dueDatesSeconds: (number | null)[],
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const dates = xdr.ScVal.scvVec(
+    dueDatesSeconds.map((due) =>
+      nativeToScVal(BigInt(due ?? 0), { type: 'u64' }),
+    ),
+  );
+  const op = contract.call(
+    'set_milestone_due',
+    nativeToScVal(id, { type: 'u32' }),
+    dates,
+  );
+  return buildTx(sourceAddress, op);
+}
+
+/** Build `reclaim_overdue`: the client claws back one overdue milestone. */
+export async function buildReclaimOverdueTx(
+  id: number,
+  milestoneIndex: number,
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'reclaim_overdue',
+    nativeToScVal(id, { type: 'u32' }),
+    nativeToScVal(milestoneIndex, { type: 'u32' }),
   );
   return buildTx(sourceAddress, op);
 }
@@ -226,9 +324,123 @@ export async function buildCancelTx(
   const contract = getEscrowContract();
   const op = contract.call(
     'cancel_contract',
-    nativeToScVal(id, { type: 'u32' })
+    escrowIdScVal(id)
   );
   return buildTx(sourceAddress, op);
+}
+
+export async function buildIssueReputationTx(
+  id: number,
+  rating: number,
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'issue_reputation',
+    nativeToScVal(id, { type: 'u64' }),
+    nativeToScVal(rating, { type: 'u32' })
+  );
+  return buildTx(sourceAddress, op);
+}
+
+export async function buildRateClientTx(
+  id: number,
+  rating: number,
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'rate_client',
+    nativeToScVal(id, { type: 'u64' }),
+    nativeToScVal(rating, { type: 'u32' })
+  );
+  return buildTx(sourceAddress, op);
+}
+
+export async function buildOpenDisputeTx(
+  id: number,
+  caller: string,
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'open_dispute',
+    nativeToScVal(BigInt(id), { type: 'u64' }),
+    nativeToScVal(caller, { type: 'address' }),
+  );
+  return buildTx(caller, op);
+}
+
+export async function buildResolveDisputeTx(
+  caller: string,
+  id: number,
+  freelancerBps: number,
+  bondToOpener: boolean,
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'resolve_dispute',
+    nativeToScVal(caller, { type: 'address' }),
+    nativeToScVal(BigInt(id), { type: 'u64' }),
+    nativeToScVal(freelancerBps, { type: 'u32' }),
+    nativeToScVal(bondToOpener, { type: 'bool' }),
+  );
+  return buildTx(caller, op);
+}
+
+export async function buildSubmitMilestoneTx(
+  id: number,
+  milestoneIndex: number,
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'submit_milestone',
+    nativeToScVal(id, { type: 'u32' }),
+    nativeToScVal(milestoneIndex, { type: 'u32' })
+  );
+  return buildTx(sourceAddress, op);
+}
+
+export async function buildClaimMilestoneTx(
+  id: number,
+  milestoneIndex: number,
+  sourceAddress: string
+): Promise<BuiltTx> {
+  const contract = getEscrowContract();
+  const op = contract.call(
+    'claim_milestone',
+    nativeToScVal(id, { type: 'u32' }),
+    nativeToScVal(milestoneIndex, { type: 'u32' })
+  );
+  return buildTx(sourceAddress, op);
+}
+
+export type MilestoneStatus = 'Pending' | 'Submitted' | 'Released';
+
+export async function getMilestoneStatus(
+  id: number,
+  milestoneIndex: number
+): Promise<MilestoneStatus> {
+  const retval = await simulateRead('get_milestone_status', [
+    nativeToScVal(id, { type: 'u32' }),
+    nativeToScVal(milestoneIndex, { type: 'u32' }),
+  ]);
+  const native = scValToNative(retval);
+  const variant = Array.isArray(native) && native.length === 1 ? native[0] : native;
+  if (variant === 'Pending' || variant === 'Submitted' || variant === 'Released') {
+    return variant;
+  }
+  throw new Error(`Unknown milestone status: ${String(variant)}`);
+}
+
+export async function getReviewWindow(id: number): Promise<number> {
+  const retval = await simulateRead('get_review_window', [
+    nativeToScVal(id, { type: 'u32' }),
+  ]);
+  const native = scValToNative(retval);
+  if (typeof native === 'bigint') return Number(native);
+  if (typeof native === 'number') return native;
+  throw new Error(`Unexpected review window type: ${typeof native}`);
 }
 
 // ── Storage TTL checks ──────────────────────────────────────────────────────
