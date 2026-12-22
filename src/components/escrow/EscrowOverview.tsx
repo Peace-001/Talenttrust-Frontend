@@ -7,6 +7,9 @@ import { MilestoneTimeline } from '@/components/milestones/MilestoneTimeline';
 import { RevisionHistory } from '@/components/escrow/RevisionHistory';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { WatchToggle } from '@/components/WatchToggle';
+import { useAllowedActions, useContract } from '@/hooks/useContracts';
+import { useOptionalWallet } from '@/components/wallet/WalletProvider';
+import type { AllowedActionName, AllowedActions } from '@/lib/api';
 import { useEscrowStream } from '@/hooks/useEscrowStream';
 import { useConfirm } from '@/components/ui/ConfirmProvider';
 import { api } from '@/lib/api';
@@ -77,6 +80,60 @@ function OverviewLoading() {
   );
 }
 
+const ACTION_LABELS: Record<AllowedActionName, string> = {
+  deposit: 'Fund escrow',
+  release: 'Release a milestone',
+  dispute: 'Open a dispute',
+  resolve: 'Resolve dispute',
+  cancel: 'Cancel escrow',
+  rate: 'Rate the freelancer',
+};
+
+function NextSteps({
+  id,
+  address,
+  actions,
+  error,
+  isLoading,
+}: {
+  id: number;
+  address: string | null;
+  actions: AllowedActions | null;
+  error: Error | null;
+  isLoading: boolean;
+}) {
+  if (!address) return null;
+  const available = actions?.actions.filter((action) => action.allowed) ?? [];
+
+  return (
+    <section className="card stack" aria-labelledby="escrow-next-steps-heading" style={{ marginTop: 16 }}>
+      <h2 id="escrow-next-steps-heading">Next steps</h2>
+      {error ? (
+        <p className="small muted" role="status">Could not load available actions right now.</p>
+      ) : isLoading ? (
+        <p className="small muted" role="status">Checking available actions…</p>
+      ) : available.length ? (
+        <ul className="stack" style={{ margin: 0, paddingLeft: 20 }}>
+          {available.map(({ action }) => (
+            <li key={action}>
+              <Link href={`/contracts#escrow-${id}`}>{ACTION_LABELS[action]}</Link>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="small muted">No actions are available right now.</p>
+      )}
+    </section>
+  );
+}
+
+  const wallet = useOptionalWallet();
+  const walletAddress = wallet?.state.type === 'connected' ? wallet.address : null;
+  const {
+    allowedActions,
+    error: allowedActionsError,
+    isLoading: allowedActionsLoading,
+  } = useAllowedActions(id, walletAddress);
   const streamStatus = useEscrowStream(contract ? id : null);
 export function EscrowOverview({ id, walletAddress }: { id: number; walletAddress?: string }) {
   const router = useRouter();
@@ -256,6 +313,14 @@ export function EscrowOverview({ id, initialContract }: { id: number; initialCon
         <Progress contract={contract} label="Funded" value={contract.fundedAmount} />
         <Progress contract={contract} label="Released" value={contract.releasedAmount} />
       </section>
+
+      <NextSteps
+        id={contract.id}
+        address={walletAddress}
+        actions={allowedActions}
+        error={allowedActionsError}
+        isLoading={allowedActionsLoading}
+      />
 
       <section className="card" aria-labelledby="escrow-parties-heading" style={{ marginTop: 16 }}>
         <h2 id="escrow-parties-heading">Parties</h2>

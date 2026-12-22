@@ -27,9 +27,10 @@ class FakeEventSource {
 
 const originalEventSource = globalThis.EventSource;
 
-const hook = vi.hoisted(() => ({ useContract: vi.fn() }));
+const hook = vi.hoisted(() => ({ useContract: vi.fn(), useAllowedActions: vi.fn(), useOptionalWallet: vi.fn() }));
 
-vi.mock('@/hooks/useContracts', () => ({ useContract: hook.useContract }));
+vi.mock('@/hooks/useContracts', () => ({ useContract: hook.useContract, useAllowedActions: hook.useAllowedActions }));
+vi.mock('@/components/wallet/WalletProvider', () => ({ useOptionalWallet: hook.useOptionalWallet }));
 vi.mock('next/link', () => ({
   default: ({ children, href, ...props }: { children: React.ReactNode; href: string }) => (
     <a href={href} {...props}>
@@ -99,6 +100,10 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.EventSource = originalEventSource;
+  hook.useAllowedActions.mockReset();
+  hook.useOptionalWallet.mockReset();
+  hook.useOptionalWallet.mockReturnValue(null);
+  hook.useAllowedActions.mockReturnValue({ allowedActions: null, error: null, isLoading: false });
 });
 
 describe('EscrowOverview', () => {
@@ -134,6 +139,80 @@ describe('EscrowOverview', () => {
       '/contracts/42/activity',
     );
     expect(screen.getByText('Revision history')).toBeInTheDocument();
+  });
+
+  it('shows API-allowed next steps for the connected wallet with dashboard links', () => {
+    hook.useContract.mockReturnValue({
+      contract,
+      error: null,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+    hook.useOptionalWallet.mockReturnValue({
+      state: { type: 'connected', address: 'GCLIENT' },
+      address: 'GCLIENT',
+    });
+    hook.useAllowedActions.mockReturnValue({
+      allowedActions: {
+        status: 'Disputed',
+        actions: [
+          { action: 'dispute', allowed: false },
+          { action: 'resolve', allowed: true },
+          { action: 'cancel', allowed: true },
+        ],
+      },
+      error: null,
+      isLoading: false,
+    });
+
+    renderOverview();
+
+    expect(screen.getByRole('heading', { name: 'Next steps' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Resolve dispute' })).toHaveAttribute('href', '/contracts#escrow-42');
+    expect(screen.getByRole('link', { name: 'Cancel escrow' })).toHaveAttribute('href', '/contracts#escrow-42');
+    expect(screen.queryByRole('link', { name: 'Open a dispute' })).not.toBeInTheDocument();
+    expect(hook.useAllowedActions).toHaveBeenCalledWith(42, 'GCLIENT');
+  });
+
+  it('shows no Next steps card when no wallet is connected', () => {
+    hook.useContract.mockReturnValue({
+      contract,
+      error: null,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+
+    renderOverview();
+
+    expect(screen.queryByRole('heading', { name: 'Next steps' })).not.toBeInTheDocument();
+    expect(hook.useAllowedActions).toHaveBeenCalledWith(42, null);
+  });
+
+  it('shows a muted note when loading allowed actions fails', () => {
+    hook.useContract.mockReturnValue({
+      contract,
+      error: null,
+      isLoading: false,
+      isValidating: false,
+      mutate: vi.fn(),
+    });
+    hook.useOptionalWallet.mockReturnValue({
+      state: { type: 'connected', address: 'GCLIENT' },
+      address: 'GCLIENT',
+    });
+    hook.useAllowedActions.mockReturnValue({
+      allowedActions: null,
+      error: new Error('API unavailable'),
+      isLoading: false,
+    });
+
+    renderOverview();
+
+    expect(screen.getByRole('heading', { name: 'Next steps' })).toBeInTheDocument();
+    const note = screen.getByText('Could not load available actions right now.');
+    expect(note).toHaveClass('muted');
   });
 
   it('shows a friendly not-found state for API 404 errors', () => {
