@@ -15,6 +15,7 @@ import { simulateSignSubmit, TxStatus } from '@/lib/stellar/submit';
 import { isTransactionCancelled } from '@/lib/stellar/transaction';
 import { parseContractError } from '@/lib/stellar/errors';
 import { explorerTxUrl } from '@/lib/stellar/config';
+import { StorageTtlNotice } from './StorageTtlNotice';
 
 // ── Guard logic (pure, exported for tests) ───────────────────────────────────
 
@@ -284,25 +285,31 @@ export default function OnChainEscrowActions({ id }: OnChainEscrowActionsProps) 
 
   if (loading) {
     return (
-      <div
-        role="status"
-        aria-label="Loading contract"
-        className="card"
-      >
-        <p className="small muted">Loading contract…</p>
-      </div>
+      <>
+        <StorageTtlNotice id={id} />
+        <div
+          role="status"
+          aria-label="Loading contract"
+          className="card"
+        >
+          <p className="small muted">Loading contract…</p>
+        </div>
+      </>
     );
   }
 
   if (loadError) {
     return (
-      <div role="alert" className="alert alert-error">
-        <p className="small">{loadError}</p>
-      </div>
+      <>
+        <StorageTtlNotice id={id} />
+        <div role="alert" className="alert alert-error">
+          <p className="small">{loadError}</p>
+        </div>
+      </>
     );
   }
 
-  if (!escrow) return null;
+  if (!escrow) return <StorageTtlNotice id={id} />;
 
   const remaining = escrow.totalAmount - escrow.fundedAmount;
   const refundAmount = escrow.fundedAmount - escrow.releasedAmount;
@@ -313,6 +320,7 @@ export default function OnChainEscrowActions({ id }: OnChainEscrowActionsProps) 
 
   return (
     <>
+      <StorageTtlNotice id={id} />
       {showCancel && (
         <CancelDialog
           refundAmount={refundAmount}
